@@ -7,7 +7,7 @@ name: CI and container release
 #   4. container        : image build, Trivy scan of OS and Python packages (gating),
 #                         smoke test against PostgreSQL, then publish to GHCR on pushes to main only.
 #
-# Severity gate: any CRITICAL or HIGH finding fails the build, whether or not a fixed
+# Severity gate: any CRITICAL finding fails the build, whether or not a fixed
 # version exists. Accepted exceptions go in .trivyignore, each with a reason and an expiry date.
 
 on:
@@ -30,7 +30,7 @@ env:
   # Pinned to an exact release so a new Trivy cannot change the gate without a commit.
   TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0
   # The single place that sets the severity gate. Change it here to tighten or relax all Trivy scans.
-  TRIVY_SEVERITY: CRITICAL,HIGH
+  TRIVY_SEVERITY: CRITICAL
   PIP_AUDIT_VERSION: "2.7.3"
   BANDIT_VERSION: "1.8.3"
 

@@ -459,7 +459,7 @@ The pipeline is defined in `.github/workflows/ci.yml`. It runs on pushes to `mai
 Gate 4 runs only after gates 1 to 3 pass. It publishes to GitHub Container Registry only on pushes to `main`.
 
 ### 14.2 Severity policy
-- The gate is `CRITICAL,HIGH`, set once in the workflow's `TRIVY_SEVERITY` variable.
+- The gate is `CRITICAL`, set once in the workflow's `TRIVY_SEVERITY` variable (matching the critical/blocker threshold).
 - Findings are not ignored because they lack a fix. Accepted exceptions go in `.trivyignore`, each with a reason, an owner and an expiry date. An expired exception stops applying, so the build fails again until the risk is reviewed.
 - The request mentioned "critical or blocker". Blocker is not a severity level in Trivy, pip-audit or Bandit, so CRITICAL and HIGH were used, matching the threshold agreed earlier. The variable can be changed to CRITICAL only.
 

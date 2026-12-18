@@ -16,8 +16,11 @@ ENV DB_HOST=db \
 
 WORKDIR /app
 
-# Unprivileged runtime user
-RUN useradd --create-home --uid 10001 appuser
+# Apply available OS security updates and create an unprivileged runtime user
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 appuser
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
