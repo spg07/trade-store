@@ -1,0 +1,51 @@
+@startuml 01-component-diagram
+title Trade Store - component design
+
+skinparam shadowing false
+skinparam defaultTextAlignment center
+skinparam componentStyle rectangle
+
+actor "Client\n(trading, compliance, analysts)" as Client
+
+package "api.py  (FastAPI app, create_app)" as API {
+  [Routes\nPOST /trades\nPUT /trades/{trade_id}\nGET /trades, /trades/{trade_id}\nGET /trades/{trade_id}/versions\nPOST /trades/expiry\nGET /health] as Routes
+  [Exception handlers\n404 / 409 / 422 / 503] as Handlers
+}
+
+package "schemas.py" as Schemas {
+  [TradeIn, TradeOut, ExpiryResult\n(pydantic models)] as Models
+}
+
+package "trade_store.py" as Domain {
+  [TradeStore\ncreate, revise, get, history,\nall_sorted, expire_matured, ping] as Store
+  [TradeSubmission, Trade\n(frozen dataclasses)] as Types
+  [Rejection errors\nLowerVersion, MaturityInPast,\nTradeNotFound, IdempotencyKeyMismatch] as Errors
+}
+
+package "config.py" as Config {
+  [database_url_from_env()\nDATABASE_URL or DB_* variables] as Env
+}
+
+package "expiry_job.py" as Job {
+  [Scheduler\n--once or --loop --at HH:MM] as Scheduler
+}
+
+database "PostgreSQL 16\ntrades, trade_heads,\ncounters, idempotency_keys" as DB
+
+Client --> Routes : HTTPS / JSON
+Routes --> Models : validate request and shape response
+Routes --> Store : domain calls
+Store ..> Types : uses
+Store ..> Errors : raises
+Handlers ..> Errors : maps to HTTP status
+Routes --> Env : engine URL at startup
+Scheduler --> Store : expire_matured()
+Scheduler --> Env : engine URL at startup
+Store --> DB : SQLAlchemy 2.0 transactions
+note bottom of DB
+  Single source of truth.
+  Atomicity relies on
+  transactions and conditional UPDATEs.
+end note
+
+@enduml

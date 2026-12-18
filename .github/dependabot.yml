@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # Opens pull requests for dependency updates, so the scanners' findings get fixed over time.
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

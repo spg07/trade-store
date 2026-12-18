@@ -1,0 +1,273 @@
+name: CI and container release
+
+# Gates, in order. A failure in any gate stops the pipeline:
+#   1. regression-tests : unit, API and PostgreSQL regression tests. Skipped tests fail the job.
+#   2. dependency-scan  : open-source dependency vulnerabilities. Trivy gates; pip-audit reports.
+#   3. sast             : Python static analysis (Bandit, gating on HIGH severity).
+#   4. container        : image build, Trivy scan of OS and Python packages (gating),
+#                         smoke test against PostgreSQL, then publish to GHCR on pushes to main only.
+#
+# Severity gate: any CRITICAL or HIGH finding fails the build, whether or not a fixed
+# version exists. Accepted exceptions go in .trivyignore, each with a reason and an expiry date.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Cancel superseded runs on pull requests only, so a run on main is never cut off mid-publish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Matches the base image in the Dockerfile (python:3.12-slim).
+  PYTHON_VERSION: "3.12"
+  # Pinned to an exact release so a new Trivy cannot change the gate without a commit.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.77.0
+  # The single place that sets the severity gate. Change it here to tighten or relax all Trivy scans.
+  TRIVY_SEVERITY: CRITICAL,HIGH
+  PIP_AUDIT_VERSION: "2.7.3"
+  BANDIT_VERSION: "1.8.3"
+
+jobs:
+  regression-tests:
+    name: Regression tests (unit, API, PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: trades_test
+          POSTGRES_USER: trades
+          # Throwaway credential for the CI service container only.
+          POSTGRES_PASSWORD: trades-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U trades -d trades_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # The database name must contain "test": the PostgreSQL tests drop their tables first.
+      TEST_DATABASE_URL: postgresql+psycopg2://trades:trades-ci-only@localhost:5432/trades_test
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run regression tests
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee test-output.log
+
+      - name: Fail if any test was skipped
+        # PostgreSQL tests skip silently when TEST_DATABASE_URL is missing.
+        # In CI a skip means the database regression suite did not run, so it fails the job.
+        run: |
+          if grep -q '\.\.\. skipped' test-output.log; then
+            echo "::error::Tests were skipped. The PostgreSQL regression suite must run in CI."
+            grep '\.\.\. skipped' test-output.log
+            exit 1
+          fi
+
+  dependency-scan:
+    name: Open-source dependency scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Resolve dependencies to exact versions
+        # requirements.txt uses version ranges, which scanners cannot match reliably.
+        # Scan the versions that a fresh install actually resolves.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip freeze --exclude-editable > requirements.resolved.txt
+          cat requirements.resolved.txt
+
+      - name: Trivy scan of dependencies (gating)
+        # Trivy reads a pip file reliably only when it is named requirements.txt and pinned,
+        # so the resolved file is copied into its own directory under that name.
+        # The repository is mounted so Trivy can read .trivyignore. Trivy looks for that file
+        # in its working directory by default, which is not the repository inside the container.
+        run: |
+          mkdir -p scan-target
+          cp requirements.resolved.txt scan-target/requirements.txt
+          docker run --rm -v "$PWD:/src" "$TRIVY_IMAGE" fs \
+            --scanners vuln \
+            --severity "$TRIVY_SEVERITY" \
+            --exit-code 1 \
+            --no-progress \
+            --ignorefile /src/.trivyignore \
+            /src/scan-target
+
+      - name: Install pip-audit
+        run: pip install "pip-audit==${PIP_AUDIT_VERSION}"
+
+      - name: pip-audit report (informational)
+        # Cross-checks the PyPI advisory database. Its results have no severity levels,
+        # so this step reports without gating. The Trivy scan above is the gate.
+        continue-on-error: true
+        run: pip-audit -r requirements.resolved.txt --format json --output pip-audit.json
+
+      - name: Upload pip-audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pip-audit-report
+          path: pip-audit.json
+          if-no-files-found: ignore
+
+  sast:
+    name: Static analysis (Bandit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Bandit
+        run: pip install "bandit==${BANDIT_VERSION}"
+
+      - name: Run Bandit (gating on HIGH severity)
+        # -lll reports only HIGH severity findings, which is Bandit's highest level.
+        run: bandit -r . -x ./tests,./.venv -lll
+
+  container:
+    name: Build, scan, smoke test and publish container
+    needs: [regression-tests, dependency-scan, sast]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write   # needed only to push to GHCR; limited to this job
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set image name
+        # GHCR requires lowercase repository names.
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Build image
+        run: docker build -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Trivy scan of image (gating)
+        # Scans OS packages and Python libraries inside the image.
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD:/src" \
+            "$TRIVY_IMAGE" image \
+            --scanners vuln \
+            --severity "$TRIVY_SEVERITY" \
+            --exit-code 1 \
+            --no-progress \
+            --ignorefile /src/.trivyignore \
+            "$IMAGE:$GITHUB_SHA"
+
+      - name: Smoke test against PostgreSQL
+        # Starts the built image with a real PostgreSQL, then creates and reads a trade.
+        # This catches startup, configuration and schema problems that the unit tests cannot.
+        run: |
+          set -euo pipefail
+          docker network create smoke-net
+          docker run -d --name smoke-db --network smoke-net \
+            -e POSTGRES_DB=trades -e POSTGRES_USER=trades -e POSTGRES_PASSWORD=smoke-only \
+            --health-cmd "pg_isready -h localhost -U trades -d trades" \
+            --health-interval 2s --health-timeout 3s --health-retries 30 \
+            postgres:16-alpine
+
+          # Wait for the database. The health check passes only once the server is accepting
+          # TCP connections, not during the image's temporary initialisation phase.
+          for _ in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' smoke-db)
+            if [ "$status" = "healthy" ]; then break; fi
+            sleep 2
+          done
+          [ "$(docker inspect -f '{{.State.Health.Status}}' smoke-db)" = "healthy" ]
+
+          docker run -d --name smoke-api --network smoke-net -p 8000:8000 \
+            -e DB_HOST=smoke-db -e DB_PASSWORD=smoke-only "$IMAGE:$GITHUB_SHA"
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8000/health
+
+          code=$(curl -s -o create.json -w '%{http_code}' -X POST http://127.0.0.1:8000/trades \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: smoke-1' \
+            -d '{"version":1,"counterparty_id":"CP-1","portfolio_id":"B1","maturity_date":"2099-12-31"}')
+          cat create.json; echo
+          [ "$code" = "201" ]
+
+          # On an empty database the first trade is always T1.
+          curl -fsS http://127.0.0.1:8000/trades/T1 >/dev/null
+
+      - name: Show smoke test logs on failure
+        if: failure()
+        run: |
+          docker logs smoke-api || true
+          docker logs smoke-db || true
+
+      - name: Remove smoke test containers
+        if: always()
+        run: |
+          docker rm -f smoke-api smoke-db >/dev/null 2>&1 || true
+          docker network rm smoke-net >/dev/null 2>&1 || true
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image
+        # Runs only after every gate above has passed. Deploy by the commit SHA tag, not "latest".
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:latest"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"

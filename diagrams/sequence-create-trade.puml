@@ -1,0 +1,64 @@
+@startuml 04-sequence-create-trade
+title POST /trades - create a trade (with optional Idempotency-Key)
+
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+actor "Client" as Client
+participant "API\ncreate_trade" as API
+participant "TradeStore" as Store
+database "PostgreSQL" as DB
+
+Client -> API : POST /trades\nIdempotency-Key (optional), JSON body
+API -> API : validate TradeIn (unknown fields rejected)
+alt body invalid
+  API --> Client : 422 validation error
+else body valid
+  API -> Store : create(submission, idempotency_key)
+  Store -> Store : fingerprint = sha256(version, counterparty, portfolio, maturity)
+
+  alt key supplied and already used
+    Store -> DB : SELECT idempotency_keys WHERE key
+    alt same fingerprint (replay)
+      Store -> DB : SELECT trades WHERE trade_id, version (from key row)
+      Store --> API : original Trade (may be an older version)
+      API --> Client : 201 Created, Location /trades/{trade_id}
+    else different fingerprint
+      Store --> API : IdempotencyKeyMismatchError
+      API --> Client : 422 key reused with different details
+    end
+
+  else new request, or no key
+    Store -> Store : maturity_date < today ?
+    alt maturity before today
+      Store --> API : MaturityInPastError
+      API --> Client : 422 maturity in the past
+    else maturity valid
+      Store -> DB : BEGIN
+      Store -> DB : UPDATE counters SET value = value + 1 RETURNING value
+      Store -> DB : INSERT trade_heads (T<n>, seq, latest_version)
+      Store -> DB : INSERT trades (T<n>, version, terms, created_date = today)
+      opt key supplied
+        Store -> DB : INSERT idempotency_keys (key, fingerprint, T<n>, version)
+      end
+      Store -> DB : COMMIT
+      alt commit succeeds
+        Store --> API : new Trade T<n>
+        API --> Client : 201 Created, Location /trades/T<n>
+      else IntegrityError (same key committed by a concurrent request)
+        Store -> DB : ROLLBACK (counter value is not consumed)
+        Store -> DB : SELECT idempotency_keys WHERE key
+        Store --> API : replayed Trade
+        API --> Client : 201 Created (replay)
+      end
+    end
+  end
+end
+
+note over Store, DB
+  Replays are checked before the maturity rule,
+  so a replay after maturity still returns the original trade.
+  A rejected create does not use a trade number.
+end note
+
+@enduml

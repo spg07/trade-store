@@ -1,0 +1,54 @@
+# Local stack: PostgreSQL + API.
+#   export DB_PASSWORD='choose-a-strong-password'   (or put it in a .env file)
+#   docker compose up --build
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: trades
+      POSTGRES_USER: trades
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD before running compose}
+    volumes:
+      - trades-pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trades -d trades"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: trades
+      DB_USER: trades
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD before running compose}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  expiry:
+    build: .
+    command: python expiry_job.py --loop --at 00:05
+    healthcheck:
+      disable: true
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: trades
+      DB_USER: trades
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD before running compose}
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  trades-pgdata:

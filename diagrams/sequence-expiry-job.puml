@@ -1,0 +1,28 @@
+@startuml 07-sequence-expiry-job
+title Daily expiry sweep (expiry_job.py)
+
+skinparam shadowing false
+
+participant Scheduler
+participant TradeStore
+database PostgreSQL
+participant Log
+
+Scheduler -> Scheduler : sleep until 00:05
+loop every day
+  alt sweep succeeds
+    Scheduler -> TradeStore : expire_matured()
+    TradeStore -> PostgreSQL : UPDATE trades SET expired = true
+    PostgreSQL --> TradeStore : trade_ids
+    TradeStore --> Scheduler : trade IDs in numeric order
+    Scheduler -> Log : log count of newly expired trades
+  else database error
+    TradeStore -> PostgreSQL : ROLLBACK
+    Scheduler -> Log : log error
+    Scheduler -> Scheduler : sleep 300 s, then retry
+  end
+  Scheduler -> Scheduler : sleep until next day at 00:05
+end
+note over TradeStore, PostgreSQL : Sweep is idempotent. The --once mode (cron) runs one sweep and exits.
+
+@enduml

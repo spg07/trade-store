@@ -1,0 +1,57 @@
+@startuml 05-sequence-revise-trade
+title PUT /trades/{trade_id} - submit a version of an existing trade
+
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+actor "Client" as Client
+participant "API\nrevise_trade" as API
+participant "TradeStore" as Store
+database "PostgreSQL" as DB
+
+Client -> API : PUT /trades/{trade_id}\nJSON body (TradeIn)
+API -> API : validate trade_id pattern and TradeIn body
+alt invalid trade_id or body
+  API --> Client : 422 validation error
+else valid request
+  API -> Store : revise(trade_id, submission)
+  Store -> Store : check maturity_date >= today (UTC)
+  alt maturity_date < today
+    Store --> API : MaturityInPastError
+    API --> Client : 422 maturity date is before today
+  else maturity valid
+    Store -> DB : BEGIN
+    Store -> DB : UPDATE trade_heads\nSET latest_version = v\nWHERE trade_id = id AND latest_version <= v\nRETURNING seq
+
+    alt no row updated
+      Store -> DB : SELECT latest_version FROM trade_heads WHERE trade_id = id
+      Store -> DB : ROLLBACK
+      alt trade_id not found
+        Store --> API : TradeNotFoundError
+        API --> Client : 404 Not Found
+      else v < latest_version
+        Store --> API : LowerVersionError
+        API --> Client : 409 Conflict (lower version)
+      end
+    else head updated (v >= latest_version)
+      Store -> DB : UPDATE trades\nSET counterparty_id, portfolio_id, maturity_date, expired = false\nWHERE trade_id = id AND version = v\nRETURNING *
+      alt equal version (row replaced)
+        Store -> DB : COMMIT
+        Store --> API : Trade (original created_date preserved)
+        API --> Client : 200 OK, TradeOut
+      else higher version (no existing row for v)
+        Store -> DB : INSERT INTO trades (..., created_date = today, expired = false)
+        Store -> DB : COMMIT
+        Store --> API : Trade (created_date = today)
+        API --> Client : 200 OK, TradeOut
+      end
+    end
+  end
+end
+
+note over Store, DB
+  The conditional UPDATE on trade_heads locks the trade's head row until COMMIT,
+  so concurrent revisions cannot store a lower version after a higher one.
+end note
+
+@enduml

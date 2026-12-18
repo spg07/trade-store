@@ -1,0 +1,46 @@
+@startuml 02-deployment-diagram
+!pragma layout smetana
+title Trade Store - deployment (local stack, CI and publishing)
+
+skinparam shadowing false
+skinparam defaultTextAlignment center
+
+actor "Client" as Client
+
+node "Developer machine / Docker host\n(docker compose)" as Host {
+  node "db\npostgres:16-alpine" as DbNode {
+    database "PostgreSQL\nvolume: trades-pgdata\nport 5432" as DB
+  }
+  node "api\npython:3.12-slim\nuvicorn api:app, 1 worker\nport 8000" as ApiNode {
+    artifact "api.py\nconfig.py, schemas.py, trade_store.py" as ApiArtifact
+  }
+  node "expiry\npython:3.12-slim\npython expiry_job.py --loop --at 00:05" as ExpNode {
+    artifact "expiry_job.py" as ExpArtifact
+  }
+}
+
+node "GitHub Actions\nubuntu-24.04 runner" as Runner {
+  artifact "ci.yml\n1 regression tests\n2 dependency scan (Trivy, pip-audit)\n3 SAST (Bandit)\n4 image build, scan, smoke test" as Pipeline
+}
+
+cloud "GitHub Container Registry\nghcr.io/<owner>/<repo>" as GHCR
+
+Client --> ApiNode : HTTP 8000
+ApiNode --> DbNode : TCP 5432 (DB_HOST=db)
+ExpNode --> DbNode : TCP 5432 (DB_HOST=db)
+ExpNode ..> ApiNode : starts after api is healthy
+
+Pipeline --> GHCR : push on main\ntags: commit SHA, latest
+GHCR ..> ApiNode : image source for deployment\n(compose builds locally today)
+
+note right of ExpNode
+  Runs the daily sweep.
+  Restarts unless stopped.
+end note
+
+note bottom of DbNode
+  Secrets: DB_PASSWORD supplied at runtime
+  (environment or .env file), never in the image.
+end note
+
+@enduml

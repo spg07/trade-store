@@ -1,0 +1,57 @@
+@startuml 06-sequence-read-trade
+title Read endpoints - latest version, full history, listing
+
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+actor "Client" as Client
+participant "API" as API
+participant "TradeStore" as Store
+database "PostgreSQL" as DB
+
+group GET /trades/{trade_id} - latest version
+  Client -> API : GET /trades/{trade_id}
+  API -> API : check trade_id pattern (else 422)
+  API -> Store : get(trade_id)
+  Store -> DB : SELECT trades JOIN trade_heads\nON version = latest_version
+  alt trade found
+    DB --> Store : row
+    Store --> API : Trade
+    API --> Client : 200 OK, TradeOut
+  else unknown trade
+    DB --> Store : no row
+    Store --> API : None
+    API --> Client : 404 Not Found
+  end
+end
+
+group GET /trades/{trade_id}/versions - full history
+  Client -> API : GET /trades/{trade_id}/versions
+  API -> Store : history(trade_id)
+  Store -> DB : SELECT trade_heads WHERE trade_id
+  alt trade found
+    Store -> DB : SELECT trades WHERE trade_id ORDER BY version
+    DB --> Store : rows, oldest version first
+    Store --> API : List[Trade]
+    API --> Client : 200 OK, list
+  else unknown trade
+    Store --> API : None
+    API --> Client : 404 Not Found
+  end
+end
+
+group GET /trades - latest version of every trade
+  Client -> API : GET /trades
+  API -> Store : all_sorted()
+  Store -> DB : SELECT latest rows ORDER BY trade_heads.seq
+  DB --> Store : rows in numeric order (T1, T2, ... T10)
+  Store --> API : List[Trade]
+  API --> Client : 200 OK, list
+end
+
+note over Store, DB
+  Ordering uses the stored sequence number, not the text of the ID,
+  so T10 sorts after T9.
+end note
+
+@enduml

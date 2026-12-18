@@ -1,0 +1,109 @@
+@startuml 03-class-diagram
+title Trade Store - class design
+
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+package "schemas.py  (API contract)" {
+  class TradeIn <<pydantic>> {
+    +version : int  {>= 1}
+    +counterparty_id : str  {1..64 chars}
+    +portfolio_id : str  {1..64 chars}
+    +maturity_date : date
+    extra fields forbidden
+  }
+  class TradeOut <<pydantic>> {
+    +trade_id : str
+    +version : int
+    +counterparty_id : str
+    +portfolio_id : str
+    +maturity_date : date
+    +created_date : date
+    +expired : bool
+  }
+  class ExpiryResult <<pydantic>> {
+    +expired_trade_ids : List[str]
+  }
+}
+
+package "trade_store.py  (domain and persistence)" {
+  class TradeSubmission <<frozen dataclass>> {
+    +version : int
+    +counterparty_id : str
+    +portfolio_id : str
+    +maturity_date : date
+  }
+  class Trade <<frozen dataclass>> {
+    +trade_id : str
+    +version : int
+    +counterparty_id : str
+    +portfolio_id : str
+    +maturity_date : date
+    +created_date : date
+    +expired : bool = False
+  }
+  class TradeStore {
+    -_engine : Engine
+    -_today : Callable[[], date]
+    +create(submission, idempotency_key) : Trade
+    +revise(trade_id, submission) : Trade
+    +get(trade_id) : Trade?
+    +get_version(trade_id, version) : Trade?
+    +history(trade_id) : List[Trade]?
+    +all_sorted() : List[Trade]
+    +expire_matured() : List[str]
+    +ping()
+    -_next_sequence(conn) : int
+    -_replay(key, fingerprint) : Trade?
+  }
+  class TradeRejectedError <<exception>>
+  class LowerVersionError <<exception>>
+  class MaturityInPastError <<exception>>
+  class TradeNotFoundError <<exception>>
+  class IdempotencyKeyMismatchError <<exception>>
+  note as N_tables
+    SQLAlchemy tables (metadata)
+    trades        PK (trade_id, version)
+    trade_heads   PK trade_id; seq UNIQUE; latest_version
+    counters      PK name; value
+    idempotency_keys  PK key; fingerprint; trade_id; version
+  end note
+}
+
+package "api.py  (HTTP layer)" {
+  class "create_app()" as CreateApp <<function>> {
+    +create_app(database_url, today_provider, store) : FastAPI
+  }
+}
+
+package "config.py" {
+  class Config <<module>> {
+    +database_url_from_env(env) : str
+  }
+}
+
+package "expiry_job.py" {
+  class ExpiryJob <<module>> {
+    +next_run(now, at) : datetime
+    +run_once(store) : List[str]
+    +run_daily(store, at, ...) : int
+  }
+}
+
+TradeIn ..> TradeSubmission : mapped by _submission()
+TradeStore ..> TradeSubmission : accepts
+TradeStore ..> Trade : returns
+TradeOut ..> Trade : built from (from_attributes)
+ExpiryResult ..> TradeStore : from expire_matured()
+TradeStore ..> TradeRejectedError : raises
+TradeRejectedError <|-- LowerVersionError
+TradeRejectedError <|-- MaturityInPastError
+TradeRejectedError <|-- TradeNotFoundError
+TradeRejectedError <|-- IdempotencyKeyMismatchError
+CreateApp ..> TradeStore : creates, stores on app.state
+CreateApp ..> Config : engine URL
+ExpiryJob ..> TradeStore : run_once / run_daily
+ExpiryJob ..> Config : engine URL
+
+@enduml

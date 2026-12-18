@@ -1,0 +1,8 @@
+# Accepted vulnerability exceptions for the Trivy gate (CRITICAL and HIGH).
+#
+# Each entry needs a reason, an owner and an expiry date. An expired entry is no
+# longer honoured, so the build fails again until the risk is reviewed.
+#
+# Format:  CVE-YYYY-NNNNN exp:YYYY-MM-DD   # reason; owner
+#
+# No exceptions are accepted yet.
